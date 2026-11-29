@@ -146,6 +146,22 @@ def check_payload(label, ext, raw):
         txt = raw.decode("utf-8", errors="replace")
         if "ISO-10303-21;" not in txt or "END-ISO-10303-21;" not in txt:
             hard_errors.append(f"{label}: IFC missing ISO-10303-21 header/trailer")
+        elif "::" not in label and os.path.exists(label):
+            # Validate with ifcopenshell in a subprocess if available so C++ segfaults
+            # (signal 11) or STEP schema errors are caught before submission.
+            import subprocess as _sp
+            _r = _sp.run(
+                [sys.executable, "-c",
+                 "import sys\ntry:\n import ifcopenshell\nexcept ImportError:\n sys.exit(0)\n"
+                 "m = ifcopenshell.open(sys.argv[1])\nassert len(list(m)) > 0, 'empty IFC'\n",
+                 label],
+                capture_output=True, text=True, timeout=20,
+            )
+            if _r.returncode != 0:
+                msg = (_r.stderr or _r.stdout or f"exit {_r.returncode}").strip()[:200]
+                hard_errors.append(
+                    f"{label}: ifcopenshell parse failed (rc={_r.returncode}: {msg}); generate IFC via ifcopenshell API instead of raw text"
+                )
     elif ext == ".dxf":
         txt = raw.decode("utf-8", errors="replace")
         if "EOF" not in txt or "ENTITIES" not in txt:
