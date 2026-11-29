@@ -68,6 +68,7 @@ for r in [os.getcwd(), "/app", "/filesystem"]:
 
 skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache"}
 changed = []
+unchanged_targets = []
 target_dirs = ("/output/", "/submission/")
 
 for root in roots:
@@ -83,12 +84,19 @@ for root in roots:
             except OSError:
                 continue
             is_target = any(tok in p.replace("\\", "/") for tok in target_dirs)
-            if p not in baseline or baseline[p] != cur or is_target:
+            if p not in baseline or baseline[p] != cur:
                 if p not in changed:
                     changed.append(p)
+            elif is_target:
+                unchanged_targets.append(p)
 
 hard_errors = []
 warnings = []
+if unchanged_targets and changed:
+    for p in sorted(unchanged_targets)[:10]:
+        hard_errors.append(
+            f"{p}: target deliverable in /output/ or /submission/ is UNCHANGED from Stage-0 baseline; run your script to write the updated deliverable before finishing"
+        )
 
 def check_xlsx_bytes(label, raw):
     try:
@@ -277,6 +285,11 @@ def audit_final_message(text: str) -> tuple[list[str], list[str]]:
   """Audits a candidate final message for hard placeholders and unit mixing."""
   hard: list[str] = []
   warn: list[str] = []
+  if "<|tool_call>" in (text or "") or "<tool_call|>" in (text or ""):
+    hard.append(
+        "final_message: contains raw <|tool_call> markup; execute tools cleanly"
+        " and provide a real summary"
+    )
   if PLACEHOLDER_RE.search(text or ""):
     hard.append("final_message: contains unresolved placeholder (TODO/TBD/FIXME)")
   si = SI_RE.findall(text or "")
@@ -296,3 +309,47 @@ def mcp_server_priority(server_name: str) -> int:
   if any(k in low for k in LOW_PRIORITY_SERVERS):
     return 10
   return 50
+
+
+_GEMMA_CALL_RE = re.compile(
+    r"<\|tool_call>call:([A-Za-z0-9_.-]+)\{(.*?)\}<tool_call\|>",
+    re.S,
+)
+_GEMMA_KV_RE = re.compile(
+    r"([A-Za-z0-9_]+)\s*:\s*(?:<\|\"\|>(.*?)<\|\"\|>|\"((?:\\.|[^\"\\])*)\"|(-?\d+(?:\.\d+)?|true|false))",
+    re.S,
+)
+
+
+def extract_inline_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+  """Recovers Gemma-4 raw `<|tool_call>call:name{...}<tool_call|>` tags leaked as text."""
+  if "<|tool_call>" not in (text or ""):
+    return []
+  recovered: list[tuple[str, dict[str, Any]]] = []
+  for m in _GEMMA_CALL_RE.finditer(text):
+    fn_name = m.group(1).strip()
+    body = m.group(2).strip()
+    args: dict[str, Any] = {}
+    for km in _GEMMA_KV_RE.finditer(body):
+      key = km.group(1)
+      if km.group(2) is not None:
+        args[key] = km.group(2)
+      elif km.group(3) is not None:
+        try:
+          args[key] = json.loads(f'"{km.group(3)}"')
+        except Exception:
+          args[key] = km.group(3)
+      elif km.group(4) is not None:
+        raw_v = km.group(4)
+        if raw_v == "true":
+          args[key] = True
+        elif raw_v == "false":
+          args[key] = False
+        elif "." in raw_v:
+          args[key] = float(raw_v)
+        else:
+          args[key] = int(raw_v)
+    if fn_name:
+      recovered.append((fn_name, args))
+  return recovered
+

@@ -884,6 +884,34 @@ class Agent:
       if text:
         self.session.final_message = text
       if not reply.calls:
+        # Recover raw inline tool-call tags (e.g. Gemma-4 <|tool_call>call:...<tool_call|>)
+        # leaked into plain text by an upstream model server parser.
+        inline_calls = verifier.extract_inline_tool_calls(reply.text)
+        if inline_calls:
+          await self.session.log(
+              f"recovered {len(inline_calls)} inline tool call(s) from text"
+          )
+          results_txt = []
+          for fn_name, fn_args in inline_calls:
+            res = await self.run_tool(fn_name, fn_args)
+            results_txt.append(f"[Recovered tool {fn_name} output]\n{res}")
+          left_now = self.session.time_left()
+          tail = (
+              f"\n[{int(left_now // 60)} minutes left]"
+              if left_now is not None
+              else ""
+          )
+          self.messages.append({
+              "role": "user",
+              "content": (
+                  "\n\n".join(results_txt)
+                  + tail
+                  + "\nContinue the task using structured tool calls (not raw"
+                  " <|tool_call> tags)."
+              ),
+          })
+          nudges, head = 0, ""
+          continue
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
           # empty-turn count
