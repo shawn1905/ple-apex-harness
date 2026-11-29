@@ -860,11 +860,15 @@ class Agent:
         {"role": "user", "content": self.session.instruction},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head, hard_gate_passes = 0, "", 0
+    nudges, head, hard_gate_passes, length_cuts, turn = 0, "", 0, 0, 0
+    max_turns = int(os.environ.get("MAX_TURNS", "160"))
     while True:
+      turn += 1
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      if turn > max_turns:
+        return await self.finish(f"Turn budget ({max_turns}) reached.")
       try:
         reply = await self.complete(head=head)
       except OutOfTime:
@@ -874,6 +878,12 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      print(
+          f"turn={turn} finish={reply.finish} calls={len(reply.calls)}"
+          f" chars={len(reply.text)}",
+          file=sys.stderr,
+          flush=True,
+      )
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -910,21 +920,35 @@ class Agent:
                   " <|tool_call> tags)."
               ),
           })
-          nudges, head = 0, ""
+          nudges, head, length_cuts = 0, "", 0
           continue
         if visible(reply.text) and reply.finish == "length":
-          # cut off at the output limit: ask for the rest, and reset the
-          # empty-turn count
-          nudges, head = 0, head + reply.text
-          self.messages.append({
-              "role": "user",
-              "content": (
-                  f"Your reply was cut off at the {self.max_output}-token"
-                  " output limit. Continue where it stopped, and put long"
-                  " content in files with write_file rather than in a reply."
-              ),
-          })
-          continue
+          length_cuts += 1
+          if length_cuts <= 2:
+            nudges, head = 0, head + reply.text
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    f"Your reply was cut off at the output limit. Be brief and"
+                    " immediately call a tool (write_file in smaller parts or"
+                    " run bash) rather than long prose."
+                ),
+            })
+            continue
+          # Break infinite length-cutoff loops by dropping stalled prose & forcing action
+          length_cuts, head = 0, ""
+          nudges += 1
+          if nudges < 3:
+            self.messages.append({
+                "role": "user",
+                "content": (
+                    "Stop long reasoning. Emit ONE short tool call right now"
+                    " (e.g., write_file or bash to produce/verify the required"
+                    " deliverable file), or if all deliverables are complete,"
+                    " give a concise 5-line final summary."
+                ),
+            })
+            continue
         if visible(reply.text) or nudges >= 2:
           # Deterministic Pre-Finish Hard-Gate Intercept: catch broken zips,
           # Excel formula errors (#REF!/#DIV/0!), Python syntax errors, or
@@ -973,7 +997,7 @@ class Agent:
             ),
         })
         continue
-      nudges, head = 0, ""
+      nudges, head, length_cuts = 0, "", 0
       for call, args in zip(reply.calls.values(), arguments):
         result = (
             await self.run_tool(call["name"], args)
